@@ -1,0 +1,18 @@
+{
+  "name": "jet_architecture",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "dev": "likec4 build -o dist && likec4 preview",
+    "build": "likec4 build -o dist",
+    "validate": "likec4 validate"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "lefthook": "^2.2.4",
+    "likec4": "^1.61.1"
+  }
+}
