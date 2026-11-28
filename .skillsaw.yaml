@@ -9,7 +9,8 @@ rules:
     enabled: false
 
 exclude:
-  - ".cache/**"        # клоны чужих репозиториев для c4-from-sources: их CLAUDE.md не наши
+  - ".cache/**"        # кэш инструментов
+  - "projects/**"      # проекты компаний: в git не попадают, в т.ч. клоны их репозиториев со своими CLAUDE.md
   - "node_modules/**"
   - "dist/**"
   - "**/__pycache__/**"
