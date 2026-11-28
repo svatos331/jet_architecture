@@ -222,7 +222,7 @@ def check_skills(agents):
             report("error", "SKILL-NAME", f, 1, f"directory name `{name}` is reserved or has forbidden characters")
         fm, body, body_line = frontmatter(f, "SKILL-FRONTMATTER")
         skills[name] = {"dir": d, "fm": fm or {}, "text": open(f, encoding="utf-8").read()}
-        lines = open(f, encoding="utf-8").read().count("\n") + 1
+        lines = len(open(f, encoding="utf-8").read().splitlines())  # a final newline ends the last line, it adds none
         if lines > SKILL_MAX_LINES:
             report("error", "SKILL-SIZE", f, 1, f"SKILL.md has {lines} lines; docs: keep it under {SKILL_MAX_LINES}, "
                                                  "move reference material to separate files")

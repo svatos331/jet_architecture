@@ -6,9 +6,11 @@
 
 Работает по проекту компании `projects/<имя>/`: ищет *.c4 только в нём. Проект берётся из пути
 к model.json, иначе — как у скриптов c4-from-sources (C4_PROJECT=projects/<имя> или единственный проект).
+Аналитические системы (для раздела о направлении потоков) — список id в `analytical_systems`
+файла `c4-project.json` проекта: это знание о компании, а не о скилле.
 
 Запуск из корня репозитория:
-    npx likec4 export json --skip-layout projects/<имя>/ -o projects/<имя>/.cache/arch-review/model.json
+    npx likec4 export json --skip-layout -p <имя> projects/<имя>/ -o projects/<имя>/.cache/arch-review/model.json
     python3 -I .claude/skills/arch-review/facts.py projects/<имя>/.cache/arch-review/model.json > projects/<имя>/.cache/arch-review/facts.md
 Без аргумента model.json берётся из projects/<имя>/.cache/arch-review/model.json.
 """
@@ -18,13 +20,16 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.dont_write_bytecode = True  # no __pycache__ inside the skill directories
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "c4-from-sources"))
-from c4paths import REPO, require_project  # noqa: E402
+from c4paths import REPO, likec4_name, require_project  # noqa: E402
+from verify import model_files, parse_model  # noqa: E402
 
 REPO = Path(REPO)
 ROOT = None  # каталог проекта компании, задаётся в main()
 # Системы, которые по смыслу аналитические: данные должны течь В них, а не из них в операционные.
-ANALYTICAL = {"dwh", "analyticsPlatform"}
+# Список — `analytical_systems` в c4-project.json проекта, задаётся в main().
+ANALYTICAL = set()
 DB_RE = re.compile(
     r"\b(MongoDB|Mongo|Postgres(?:QL)?|ClickHouse|MySQL|MariaDB|Redis|Valkey|SQLite|S3)\b"
     r"(?:\s+([A-Za-z_][\w\-]*))?"
@@ -36,6 +41,11 @@ SPRAWL_WORDS = ["dashboard", "dash", "bot", "monitor", "script", "cron", "loader
 
 def load(path):
     d = json.loads(Path(path).read_text())
+    if isinstance(d, list):  # the export found several LikeC4 projects (a clone with its own model): take ours
+        name = likec4_name(str(ROOT)) or ROOT.name
+        d = next((x for x in d if isinstance(x, dict) and x.get("projectId") == name), None)
+        if d is None:
+            sys.exit(f"{path}: в выгрузке нет проекта LikeC4 «{name}» — выгрузи с `-p {name}`")
     return d["elements"], list(d["relations"].values()), d.get("views", {})
 
 
@@ -57,24 +67,17 @@ def rel(f):
 
 
 def c4_files():
-    return sorted(p for p in ROOT.rglob("*.c4")
-                  if not any(x in p.relative_to(ROOT).parts for x in ("node_modules", ".cache", "dist")))
+    """Файлы модели проекта — те же, что читает verify.py (без .cache/, node_modules/, dist/ и вложенных проектов LikeC4)."""
+    hand, gen = model_files(str(ROOT))
+    return [Path(f) for f in hand + gen]
 
 
 def locate(elements, files):
-    """id элемента -> 'file:line' первого объявления."""
+    """id элемента -> 'file:line' его объявления: по полному id из разбора модели (как в verify.py),
+    а не по короткому имени — у контейнеров разных систем короткие имена совпадают."""
     texts = {f: f.read_text().splitlines() for f in files}
-    loc = {}
-    for fqn in elements:
-        name = fqn.split(".")[-1]
-        pat = re.compile(rf"^\s*{re.escape(name)}\s*=\s*\w+")
-        for f, lines in texts.items():
-            for i, line in enumerate(lines, 1):
-                if pat.match(line):
-                    loc.setdefault(fqn, f"{rel(f)}:{i}")
-                    break
-            if fqn in loc:
-                break
+    parsed, _, _ = parse_model([str(f) for f in files])
+    loc = {fqn: f"{rel(Path(parsed[fqn]['file']))}:{parsed[fqn]['line']}" for fqn in elements if fqn in parsed}
     return loc, texts
 
 
@@ -115,7 +118,7 @@ def sccs(nodes, edges):
         counter[0] += 1
         st.append(v)
         on.add(v)
-        for w in edges.get(v, ()):
+        for w in sorted(edges.get(v, ())):  # sorted: the same model gives the same report
             if w not in idx:
                 visit(w)
                 low[v] = min(low[v], low[w])
@@ -146,7 +149,7 @@ def longest_chain(edges, cyc_nodes):
         if v in memo:
             return memo[v]
         best = [v]
-        for w in edges.get(v, ()):
+        for w in sorted(edges.get(v, ())):  # sorted: among chains of one length the same one is reported every time
             if w in seen or w in cyc_nodes:
                 continue
             cand = [v] + go(w, seen | {w})
@@ -156,7 +159,7 @@ def longest_chain(edges, cyc_nodes):
         return best
 
     best = []
-    for v in edges:
+    for v in sorted(edges):
         if v in cyc_nodes:
             continue
         c = go(v, {v})
@@ -165,13 +168,43 @@ def longest_chain(edges, cyc_nodes):
     return best
 
 
+# Стрелка — от инициатора (кто вызывает, читает, пишет), а не по движению данных: `dwh.etl -[data]-> shop.db
+# 'чтение: orders'` — данные идут из shop в DWH. Куда идут сами данные, говорят тип и подпись.
+READS = re.compile(r"(?<!\w)(чтение|читает|read|reads|получение|скачивание)(?!\w)", re.I)
+WRITES = re.compile(r"(?<!\w)(запись|пишет|write|writes|выгрузка|отправка|публикация)(?!\w)", re.I)
+
+
+def payload(r):
+    """(откуда, куда) идут данные по связи, или None, если это не установить: event — от издателя;
+    подпись «чтение: …» — от цели к инициатору, «запись: …» — от инициатора к цели; иначе неизвестно."""
+    s, t = r["source"]["model"], r["target"]["model"]
+    if r.get("kind") == "event":
+        return s, t
+    text = (r.get("title") or "") + " " + (r.get("technology") or "")
+    rd, wr = READS.search(text), WRITES.search(text)
+    if rd and not wr:
+        return t, s
+    if wr and not rd:
+        return s, t
+    return None
+
+
+def analytical_systems():
+    try:
+        cfg = json.loads((ROOT / "c4-project.json").read_text())
+    except (OSError, ValueError):
+        return set()
+    return set(cfg.get("analytical_systems") or []) if isinstance(cfg, dict) else set()
+
+
 def main():
-    global ROOT
+    global ROOT, ANALYTICAL
     arg = sys.argv[1] if len(sys.argv) > 1 else None
     if arg in ("-h", "--help"):
         print(__doc__)
         return
     ROOT = Path(require_project(arg))
+    ANALYTICAL = analytical_systems()
     elements, rels, views = load(arg or ROOT / ".cache" / "arch-review" / "model.json")
     files = c4_files()
     loc, texts = locate(elements, files)
@@ -278,14 +311,33 @@ def main():
 
     # --- Направление потоков
     p("\n## 5. Потоки из аналитических систем в операционные\n")
-    p(f"Аналитические системы: {', '.join(sorted(ANALYTICAL))}.\n")
-    rev = [r for r in rels
-           if system_of(r["source"]["model"]) in ANALYTICAL
-           and system_of(r["target"]["model"]) not in ANALYTICAL
-           and elements.get(r["target"]["model"], {}).get("kind") in ("system", "container")]
+    unknown = sorted(ANALYTICAL - set(elements))
+    p(f"Аналитические системы: {', '.join(sorted(ANALYTICAL)) or 'не заданы'}"
+      + (f" (в модели нет: {', '.join(unknown)})" if unknown else "") + ".\n")
+    if not ANALYTICAL:
+        p("- раздел пуст: список id аналитических систем (DWH, аналитическая платформа) — `analytical_systems`"
+          " в c4-project.json проекта\n")
+    def operational(fqn):
+        return system_of(fqn) not in ANALYTICAL and elements.get(fqn, {}).get("kind") in ("system", "container")
+
+    rev, unknown_dir = [], []
+    for r in rels:
+        s, t = r["source"]["model"], r["target"]["model"]
+        flow = payload(r)
+        if flow:
+            if system_of(flow[0]) in ANALYTICAL and operational(flow[1]):
+                rev.append(r)
+        elif system_of(s) in ANALYTICAL and operational(t):
+            unknown_dir.append(r)
+    p("Данные идут из аналитической системы в операционную (по типу и подписи связи; стрелка — от инициатора):")
     for r in rev:
         p(f"- [{r.get('kind')}] `{r['source']['model']}` → `{r['target']['model']}`: {r.get('title','')}")
     if not rev:
+        p("- нет")
+    p("\nАналитическая система — инициатор, а куда идут данные, по подписи не понять (уточнить по коду или основанию):")
+    for r in unknown_dir:
+        p(f"- [{r.get('kind')}] `{r['source']['model']}` → `{r['target']['model']}`: {r.get('title','')}")
+    if not unknown_dir:
         p("- нет")
 
     # --- Внешние системы

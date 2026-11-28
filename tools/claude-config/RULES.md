@@ -22,6 +22,7 @@ ERROR валит push, warning показывается (`--strict` валит �
 | `HOOK-SCRIPT` | error | скрипт хука не существует или не компилируется | [hooks] |
 | `HOOK-PATH` | warning | путь к скрипту относительно cwd, а не `$CLAUDE_PROJECT_DIR` | [hooks] |
 | `HOOK-ORPHAN` | warning | скрипт в `.claude/hooks/`, который ни один хук не запускает | проект |
+| `SETTINGS-JSON` | error | `.claude/settings.json` или `settings.local.json` — невалидный JSON (Claude Code его не прочитает, хуки не сработают) | [hooks] |
 | `ORCH-GUARD` | error | агент может Edit/Write/Bash без `PreToolUse`-guard | проект |
 | `ORCH-LINK` | error | агент пишет «запускается скиллом X», а X агента не называет | проект |
 | `ORCH-ORPHAN` | warning | агента не называет ни один скилл и ни `CLAUDE.md` | проект |

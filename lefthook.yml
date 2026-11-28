@@ -7,7 +7,8 @@ pre-push:
       glob: "{.claude/**,CLAUDE.md,tools/claude-config/**}"
       run: uv run --quiet tools/claude-config/lint.py
     hook-tests:
-      glob: "{.claude/hooks/**,.claude/agents/**,.claude/settings*.json,tools/claude-config/**}"
+      # the hooks import c4paths.py and run verify.py (which imports collect.py): their changes break hooks too
+      glob: "{.claude/hooks/**,.claude/agents/**,.claude/settings*.json,.claude/skills/c4-from-sources/*.py,tools/claude-config/**}"
       run: python3 tools/claude-config/test_hooks.py
     skillsaw:
       glob: "{.claude/**,CLAUDE.md,.skillsaw*}"

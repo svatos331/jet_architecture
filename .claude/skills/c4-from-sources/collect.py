@@ -5,13 +5,16 @@ collect deployment and dependency evidence for its repositories.
 Usage:
     python3 -I collect.py REPO [REPO ...]
     python3 -I collect.py --all
+    python3 -I collect.py --project projects/<name> --all
 
 Writes into <project>/.cache/c4-from-sources (override with --out): repos/<name> (shallow clones),
 digest/<name>.md (one per repo), index.md (one line per repo with a deploy verdict)
-and facts.json (the same facts for verify.py).
+and facts.json (the same facts for verify.py). A run over some repositories updates their lines
+and keeps the others.
 
 Never reads secret material: directories named secrets / sealed-secrets /
-credentials / ssh_keys and key or .env files are skipped entirely.
+credentials / ssh_keys and key or .env files are skipped entirely, and credentials
+inside values (URLs with a password, webhook tokens, keys in query strings) are masked.
 """
 import argparse
 import fnmatch
@@ -24,33 +27,82 @@ import sys
 from collections import Counter, defaultdict
 
 # The repository holds only tools; the company project (config, model, clones, snapshots, digests) is projects/<name>/.
+sys.dont_write_bytecode = True  # no __pycache__ inside the skill directory
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from c4paths import require_project  # noqa: E402
-PROJECT = require_project()
-CACHE = os.path.join(PROJECT, ".cache", "c4-from-sources")
-# Everything company-specific lives in the project, not in the skill.
-_CFG_PATH = os.path.join(PROJECT, "c4-project.json")
-CONFIG = json.load(open(_CFG_PATH)) if os.path.isfile(_CFG_PATH) else {}
-SOURCES = CONFIG.get("sources") or ([dict(CONFIG, id="git", type="git-org")] if CONFIG.get("org") else [])
-# this adapter handles the first git organization; other source types are read by the procedure in SKILL.md
-CFG = next((x for x in SOURCES if x.get("type") == "git-org"), {})
-PROVIDER = CFG.get("provider", "github")
-HOST = CFG.get("host") or {"github": "github.com", "gitlab": "gitlab.com"}.get(PROVIDER, "")
-ORG = CFG.get("org", "")
-GITOPS = CFG.get("gitops_repo") or ""  # ArgoCD repository; none — deploy is judged by CI/CD only
-SVC_SUFFIX = CFG.get("service_dns_suffix", "-svc")  # how internal services are addressed in config (name-svc)
-UNIT_SKIP_SUFFIXES = tuple(CFG.get("unit_skip_suffixes", []))  # deploy units that are not services (DB, secrets)
-PATHS = {}  # file-safe repository name -> path in the organization (GitLab subgroups: sub/name -> sub__name)
-GITOPS_IGNORE = set(CFG.get("gitops_ignore_repos", []))
-UNIT_PREFIXES = CFG.get("unit_name_prefixes", [])
+from c4paths import require_project, resolve_project  # noqa: E402
 
+# Everything company-specific lives in the project, not in the skill: configure() fills these from
+# projects/<name>/c4-project.json. Scripts call it after reading their arguments, so `--project` picks the project.
+PROJECT = CACHE = None
+CONFIG, SOURCES, CFG = {}, [], {}
+PROVIDER, HOST, ORG, GITOPS, SVC_SUFFIX = "github", "", "", "", "-svc"
+UNIT_SKIP_SUFFIXES, GITOPS_IGNORE, UNIT_PREFIXES = (), set(), []
+PATHS = {}  # file-safe repository name -> path in the organization (GitLab subgroups: sub/name -> sub__name)
+VAL_LINK = DEPLOY_MARKERS = None
+
+
+class ConfigError(Exception):
+    """c4-project.json is missing a project, is not JSON or has the wrong shape."""
+
+
+def configure(project=None):
+    """Load the company project: `project` if given, else C4_PROJECT, the current directory or the only project."""
+    global PROJECT, CACHE, CONFIG, SOURCES, CFG, PROVIDER, HOST, ORG, GITOPS, SVC_SUFFIX
+    global UNIT_SKIP_SUFFIXES, GITOPS_IGNORE, UNIT_PREFIXES, VAL_LINK, DEPLOY_MARKERS
+    try:
+        PROJECT = resolve_project(project) if project else require_project()
+    except SystemExit as e:
+        raise ConfigError(str(e))
+    CACHE = os.path.join(PROJECT, ".cache", "c4-from-sources")
+    path = os.path.join(PROJECT, "c4-project.json")
+    try:
+        CONFIG = json.load(open(path, encoding="utf-8")) if os.path.isfile(path) else {}
+    except ValueError as e:
+        raise ConfigError(f"c4-project.json: не разбирается как JSON ({e})")
+    if not isinstance(CONFIG, dict):
+        raise ConfigError("c4-project.json: ожидается объект JSON")
+    SOURCES = [x for x in CONFIG.get("sources") or ([dict(CONFIG, id="git", type="git-org")] if CONFIG.get("org") else [])
+               if isinstance(x, dict)]
+    # this adapter handles the first git organization; other source types are read by the procedure in SKILL.md
+    CFG = next((x for x in SOURCES if x.get("type") == "git-org"), {})
+    PROVIDER = CFG.get("provider", "github")
+    HOST = CFG.get("host") or {"github": "github.com", "gitlab": "gitlab.com"}.get(PROVIDER, "")
+    ORG = CFG.get("org", "")
+    GITOPS = CFG.get("gitops_repo") or ""  # ArgoCD repository; none — deploy is judged by CI/CD only
+    SVC_SUFFIX = CFG.get("service_dns_suffix", "-svc")  # how internal services are addressed in config (name-svc)
+    UNIT_SKIP_SUFFIXES = tuple(CFG.get("unit_skip_suffixes", []))  # deploy units that are not services (DB, secrets)
+    GITOPS_IGNORE = set(CFG.get("gitops_ignore_repos", []))
+    UNIT_PREFIXES = CFG.get("unit_name_prefixes", [])
+    tlds = "|".join(["com", "app", "io", "net", "org", "dev", "ai", "cloud", "local", "co", "tech", "info", "biz"]
+                    + [re.escape(t) for t in CFG.get("extra_tlds", [])])
+    VAL_LINK = re.compile(rf"://|{re.escape(SVC_SUFFIX)}\b|\.svc\b|[a-z0-9-]+\.({tlds})\b")
+    DEPLOY_MARKERS = [
+        ("Cloudflare Pages/Workers", r"wrangler|cloudflare/pages-action"),
+        ("S3 static site", r"aws s3 (sync|cp)|s3-sync-action"),
+        ("CloudFront", r"cloudfront create-invalidation"),
+        ("container image push", r"docker/build-push-action|docker push|amazon-ecr-login|ecr get-login"),
+        ("GitOps version bump", (rf"{re.escape(ORG)}/{re.escape(GITOPS)}|" if GITOPS else "") + r"versions/.*\.yaml|argocd app"),
+        ("kubectl/helm", r"\bkubectl (apply|set|rollout)|\bhelm (upgrade|install)"),
+        ("GitHub Pages", r"actions/deploy-pages|peaceiris/actions-gh-pages|gh-pages"),
+        ("Vercel/Netlify/Fly", r"vercel|netlify|flyctl"),
+        ("SSH/rsync deploy", r"appleboy/ssh-action|appleboy/scp-action|\brsync\b|\bscp\b"),
+        ("mobile store release", r"fastlane|upload-google-play|testflight|app-store-connect|firebase.*distribution|eas build"),
+        ("Lambda/serverless", r"aws lambda update|serverless deploy|sam deploy"),
+        ("shared deploy workflow", CFG.get("shared_deploy_workflow_regex") or r"(?!x)x"),
+        ("package publish (library signal)", r"npm publish|twine upload|goreleaser|pub publish"),
+    ]
+    return PROJECT
+
+
+SECRET_DIRS = {"secrets", "sealed-secrets", "credentials", "ssh_keys"}
 SKIP_DIRS = {
-    ".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__",
-    "secrets", "sealed-secrets", "credentials", "ssh_keys", ".idea", "logs",
+    ".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__", ".idea", "logs",
     "docs", "doc", "test", "tests", "testdata", "mocks", "mock", "fixtures", "e2e",
     "coverage", ".next", ".nuxt", "Pods", "static", "public", "assets", "migrations",
-}
+} | SECRET_DIRS
 SECRET_FILE = re.compile(r"(\.pem|\.key|\.p12|\.jks|\.keystore)$|^\.env(\.(?!example|sample|template).*)?$|credential|secret", re.I)
+# A LikeC4 config inside a clone makes the clone a second LikeC4 project next to the company model.
+LIKEC4_CONFIG = re.compile(r"^(\.likec4rc|\.likec4\.config\.json|likec4\.config\.(json5?|[cm]?js|[cm]?ts))$")
 CODE_EXT = {".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".kt", ".dart", ".rb", ".java",
             ".swift", ".yaml", ".yml", ".toml", ".example", ".sample", ".sh"}
 NOISE_HOSTS = re.compile(
@@ -72,27 +124,8 @@ KEY_MSG = re.compile(r"(JETSTREAM|NATS|KAFKA|TOPIC|SUBJECT|STREAM|CONSUMER|QUEUE
 KEY_STORE = re.compile(r"(POSTGRES|MYSQL|MONGO|REDIS|CLICKHOUSE|BUCKET|S3_|DB_NAME|DATABASE|ELASTIC|BIGQUERY)")
 KEY_NOISE = re.compile(r"(TIMEOUT|TTL|REPLICAS|MAX_|MIN_|ACK_WAIT|POOL|RETR|ATTEMPT|DELAY|INTERVAL|"
                        r"BATCH|LEVEL|_PORT$|MIGRATION|PERIOD|BACKOFF|LIFETIME|IDLE|ENABLED$|DURATION|SIZE|LIMIT)")
-_TLDS = "|".join(["com", "app", "io", "net", "org", "dev", "ai", "cloud", "local", "co", "tech", "info", "biz"]
-                 + [re.escape(t) for t in CFG.get("extra_tlds", [])])
-VAL_LINK = re.compile(rf"://|{re.escape(SVC_SUFFIX)}\b|\.svc\b|[a-z0-9-]+\.({_TLDS})\b")
 SENSITIVE = re.compile(r"(PASSWORD|PASSWD|TOKEN|SECRET|_KEY$|APIKEY|PRIVATE)")
 LISTEN = re.compile(r"^(0\.0\.0\.0|127\.0\.0\.1|localhost|::)?$")
-
-DEPLOY_MARKERS = [
-    ("Cloudflare Pages/Workers", r"wrangler|cloudflare/pages-action"),
-    ("S3 static site", r"aws s3 (sync|cp)|s3-sync-action"),
-    ("CloudFront", r"cloudfront create-invalidation"),
-    ("container image push", r"docker/build-push-action|docker push|amazon-ecr-login|ecr get-login"),
-    ("GitOps version bump", (rf"{re.escape(ORG)}/{re.escape(GITOPS)}|" if GITOPS else "") + r"versions/.*\.yaml|argocd app"),
-    ("kubectl/helm", r"\bkubectl (apply|set|rollout)|\bhelm (upgrade|install)"),
-    ("GitHub Pages", r"actions/deploy-pages|peaceiris/actions-gh-pages|gh-pages"),
-    ("Vercel/Netlify/Fly", r"vercel|netlify|flyctl"),
-    ("SSH/rsync deploy", r"appleboy/ssh-action|appleboy/scp-action|\brsync\b|\bscp\b"),
-    ("mobile store release", r"fastlane|upload-google-play|testflight|app-store-connect|firebase.*distribution|eas build"),
-    ("Lambda/serverless", r"aws lambda update|serverless deploy|sam deploy"),
-    ("shared deploy workflow", CFG.get("shared_deploy_workflow_regex") or r"(?!x)x"),
-    ("package publish (library signal)", r"npm publish|twine upload|goreleaser|pub publish"),
-]
 
 
 def sh(*cmd, cwd=None, check=True):
@@ -112,13 +145,29 @@ def read(path, limit=1_000_000):
         return ""
 
 
+def disable_likec4(repo_dir):
+    """A LikeC4 config inside a clone is a second LikeC4 project next to the company model: `likec4 validate`
+    then fails on its errors and `likec4 export json` returns several projects. Rename it to <file>.c4-off."""
+    for d, dirs, files in os.walk(repo_dir):
+        dirs[:] = [x for x in dirs if x not in (".git", "node_modules")]
+        for f in files:
+            if LIKEC4_CONFIG.match(f):
+                os.replace(os.path.join(d, f), os.path.join(d, f + ".c4-off"))
+
+
 def clone(name, root, branch=None):
     dst = os.path.join(root, name)
     if os.path.isdir(os.path.join(dst, ".git")):
-        ref = branch or "HEAD"
-        r = subprocess.run(["git", "-C", dst, "fetch", "-q", "--depth", "1", "origin", ref], capture_output=True)
-        if r.returncode == 0:
-            subprocess.run(["git", "-C", dst, "reset", "-q", "--hard", "FETCH_HEAD"], capture_output=True)
+        r = subprocess.run(["git", "-C", dst, "fetch", "-q", "--depth", "1", "origin", branch or "HEAD"],
+                           capture_output=True, text=True)
+        if r.returncode != 0 and branch:  # the deployed branch is gone: the default branch, as a fresh clone does
+            return clone(name, root)
+        if r.returncode != 0:  # a stale clone would pass for the current code
+            raise RuntimeError(f"fetch {name}: {r.stderr.strip()[:200]} — клон не обновлён")
+        r = subprocess.run(["git", "-C", dst, "reset", "-q", "--hard", "FETCH_HEAD"], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"reset {name}: {r.stderr.strip()[:200]} — клон не обновлён")
+        disable_likec4(dst)
         return dst
     if PROVIDER == "github":
         args = ["gh", "repo", "clone", f"{ORG}/{name}", dst, "--", "--depth", "1", "-q"]
@@ -131,6 +180,7 @@ def clone(name, root, branch=None):
         return clone(name, root)
     if r.returncode != 0:
         raise RuntimeError(f"clone {name}: {r.stderr.strip()[:200]}")
+    disable_likec4(dst)
     return dst
 
 
@@ -190,9 +240,9 @@ def parse_gitops(gitops_dir):
     """Return {repo: [app, ...]}; app = dict(file, kind, name, namespace, env, revision, values, dirs, excludes)."""
     out = defaultdict(list)
     for d, dirs, files in os.walk(gitops_dir):
-        dirs[:] = [x for x in dirs if x not in {".git", "versions", "branches", "deployed", ".github"}]
+        dirs[:] = [x for x in dirs if x not in {".git", "versions", "branches", "deployed", ".github"} | SECRET_DIRS]
         for f in files:
-            if not f.endswith((".yaml", ".yml")):
+            if not f.endswith((".yaml", ".yml")) or SECRET_FILE.search(f):
                 continue
             path = os.path.join(d, f)
             rel = os.path.relpath(path, gitops_dir)
@@ -220,7 +270,7 @@ def parse_gitops(gitops_dir):
                     dirs_, excl = [], []
                     for m in re.finditer(r"-\s*path:\s*[\"']?([^\"'\n]+)[\"']?(\s*\n\s*exclude:\s*true)?", c):
                         (excl if m.group(2) else dirs_).append(m.group(1).strip())
-                    plain = re.search(r"(?m)^\s+path:\s*[\"']?([^\"'\n{]+)$", c)
+                    plain = re.search(r"(?m)^\s+path:\s*[\"']?([^\"'\n{]+?)[\"']?\s*$", c)
                     values = [p for ref, p in values_all if refs.get(ref) == r]
                     out[r].append(dict(
                         file=rel, kind=kind.group(1), name=(name.group(1).strip() if name else "?"),
@@ -230,6 +280,19 @@ def parse_gitops(gitops_dir):
                         env=env_of(" ".join(values)) if env_of(" ".join(values)) != "live" else env_of(rel),
                     ))
     return out
+
+
+def fill_path_params(v, p):
+    """Fill ArgoCD directory-generator parameters of the directory `p` in `v`: the Go-template syntax
+    ({{ .path.path }}, {{ .path.basename }}, {{ index .path.segments 1 }}) and the default one
+    ({{path}}, {{path.basename}}, {{path[1]}}), used unless the ApplicationSet sets goTemplate: true."""
+    segs, base = p.split("/"), p.rsplit("/", 1)[-1]
+    seg = lambda m: segs[int(m.group(1))] if int(m.group(1)) < len(segs) else m.group(0)
+    v = re.sub(r"\{\{\s*index\s+\.path\.segments\s+(\d+)\s*\}\}", seg, v)
+    v = re.sub(r"\{\{\s*path\[(\d+)\]\s*\}\}", seg, v)
+    v = re.sub(r"\{\{\s*\.?path\.basenameNormalized\s*\}\}", lambda m: re.sub(r"[^a-z0-9-]+", "-", base.lower()), v)
+    v = re.sub(r"\{\{\s*\.?path\.basename\s*\}\}", lambda m: base, v)
+    return re.sub(r"\{\{\s*\.?path(?:\.path)?\s*\}\}", lambda m: p, v)
 
 
 def units_from_gitops(apps, repo_dir):
@@ -251,17 +314,18 @@ def units_from_gitops(apps, repo_dir):
                     u["envs"].add(a["env"]); u["apps"].add(a["file"]); u["ns"][a["env"]] = a["namespace"]
                     u["values"][a["env"]] = p
         elif a["kind"] == "ApplicationSet":
-            for pattern in a["dirs"]:
-                base = pattern.rstrip("/*")
-                full = os.path.join(repo_dir, base)
-                if not os.path.isdir(full):
-                    continue
-                for d in sorted(os.listdir(full)):
-                    p = f"{base}/{d}"
-                    if any(fnmatch.fnmatch(p, x) for x in a["excludes"]) or not os.path.isdir(os.path.join(repo_dir, p)):
+            for pattern in a["dirs"]:  # directory generator: one unit per matched directory
+                pattern = pattern.strip().rstrip("/")
+                segs = pattern.split("/")
+                # the unit is named by the first wildcard segment: services/* -> the service, apps/*/overlays/prod -> the app
+                star = next((i for i, s in enumerate(segs) if any(ch in s for ch in "*?[")), len(segs) - 1)
+                matched = sorted(os.path.relpath(x, repo_dir).replace(os.sep, "/")
+                                 for x in glob.glob(os.path.join(repo_dir, pattern)) if os.path.isdir(x))
+                for p in matched:
+                    if any(fnmatch.fnmatch(p, x.strip().rstrip("/")) for x in a["excludes"]) or "secrets" in p.split("/"):
                         continue
-                    vals = [re.sub(r"\{\{\s*\.path\.path\s*\}\}", p, v) for v in a["values"]]
-                    vals = [re.sub(r"\{\{\s*\.path\.basename\s*\}\}", d, v) for v in vals]
+                    d = p.split("/")[star]
+                    vals = [fill_path_params(v, p) for v in a["values"]]
                     vals = [v for v in vals if os.path.isfile(os.path.join(repo_dir, v))]
                     if a["values"] and not vals:
                         continue  # directory has no values file for this environment
@@ -284,8 +348,27 @@ def units_from_gitops(apps, repo_dir):
 
 # ---------- signals ----------
 
+# credentials that live inside a value: the host stays (it is the evidence), the secret goes
+SECRET_URL_PATH = re.compile(r"(?i)((?:hooks\.slack\.com/(?:services|workflows|triggers)|discord(?:app)?\.com/api/webhooks"
+                             r"|webhook\.office\.com/webhookb2|outlook\.office\.com/webhook)/)[^\s\"'?#]+")
+# `?token=…` in a URL and `password=…` in a key=value DSN (libpq, JDBC): the key decides, not the variable name
+SECRET_QUERY = re.compile(r"(?i)((?:^|[?&;\s])[\w.-]*(?:key|token|secret|passw(?:or)?d|pwd|sig(?:nature)?|auth|credential|session)"
+                          r"[\w.-]*=)[^&#\s\"']+")
+SECRET_TOKEN = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+|(?:(?<=bot)|\b)\d{6,}:[\w-]{30,}"  # JWT, Telegram bot token
+                          r"|\b(?:[spr]k_(?:live|test)_\w{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}"
+                          r"|xox[abposr]-[\w-]{10,}|AKIA[0-9A-Z]{16})"  # Stripe, GitHub, GitLab, Slack, AWS keys
+                          r"|\b[0-9a-f]{32,}\b"  # hex key
+                          # a random-looking run (mixed case and digits); names of hosts, bases, paths are not like that
+                          r"|(?<![\w+/=-])(?=[A-Za-z0-9+=]*\d)(?=[A-Za-z0-9+=]*[a-z])(?=[A-Za-z0-9+=]*[A-Z])"
+                          r"[A-Za-z0-9+=]{24,}(?![\w+/=-])")
+
+
 def mask(v):
-    v = re.sub(r"://[^/@\s]+:[^/@\s]+@", "://***@", v.strip().strip("\"'"))
+    v = v.strip().strip("\"'")
+    v = re.sub(r"(?<=://)[^/@\s]+@", "***@", v)  # user:password@ and token@, an empty user too (redis://:password@)
+    v = SECRET_URL_PATH.sub(r"\1***", v)
+    v = SECRET_QUERY.sub(r"\1***", v)
+    v = SECRET_TOKEN.sub("***", v)
     return v if len(v) <= 110 else v[:107] + "..."
 
 
@@ -411,12 +494,14 @@ def workflows(repo_dir):
 def layout(repo_dir):
     facts = defaultdict(list)
     for d, dirs, files in os.walk(repo_dir):
-        dirs[:] = [x for x in dirs if x not in {".git", "node_modules", "vendor", ".venv", "dist", "build"}]
+        dirs[:] = [x for x in dirs if x not in {".git", "node_modules", "vendor", ".venv", "dist", "build"} | SECRET_DIRS]
         rel = os.path.relpath(d, repo_dir)
         if rel.count(os.sep) > 3:
             dirs[:] = []
             continue
         for f in files:
+            if SECRET_FILE.search(f):
+                continue
             p = os.path.normpath(os.path.join(rel, f))
             if f.startswith("Dockerfile"):
                 facts["dockerfiles"].append(p)
@@ -429,10 +514,12 @@ def layout(repo_dir):
             elif f in ("go.mod", "package.json", "pyproject.toml", "requirements.txt", "setup.py", "Cargo.toml"):
                 facts["manifests"].append(p)
     for p in walk(repo_dir, {".yaml", ".yml"}):
-        t = read(p, 200_000)
-        if re.search(r"(?m)^kind:\s*(Application|ApplicationSet|CronJob)\s*$", t):
-            kind = re.search(r"(?m)^kind:\s*(\w+)", t).group(1)
-            facts["in_repo_" + ("argocd" if kind.startswith("Application") else "cronjobs")].append(os.path.relpath(p, repo_dir))
+        # a file may hold several documents: judge by every `kind:`, not by the first one
+        kinds = set(re.findall(r"(?m)^kind:\s*(Application|ApplicationSet|CronJob)\s*$", read(p, 200_000)))
+        if kinds & {"Application", "ApplicationSet"}:
+            facts["in_repo_argocd"].append(os.path.relpath(p, repo_dir))
+        if "CronJob" in kinds:
+            facts["in_repo_cronjobs"].append(os.path.relpath(p, repo_dir))
     for d in ("cmd", "apps", "services", "k8s", "deploy", "deployment", "helm", "charts", "infra", "terraform"):
         if os.path.isdir(os.path.join(repo_dir, d)):
             facts["dirs"].append(d + "/: " + ", ".join(sorted(os.listdir(os.path.join(repo_dir, d)))[:60]))
@@ -557,8 +644,9 @@ def digest(name, meta, repo_dir, apps):
                     L += [f"    - {i}" for i in items[:60]]
         if src is not None:
             sdir = os.path.join(repo_dir, src) if src else repo_dir
-            fact["env"] += code_env(sdir, known)
-            for title, items in (("env defaults in code (not overridden)", code_env(sdir, known)),
+            defaults = code_env(sdir, known)  # one scan of the sources for both the facts and the digest
+            fact["env"] += defaults
+            for title, items in (("env defaults in code (not overridden)", defaults),
                                  ("message subjects in code [pub/sub by file path]", code_subjects(sdir))):
                 if items:
                     L.append(f"- {title}:")
@@ -574,17 +662,33 @@ def digest(name, meta, repo_dir, apps):
     return verdict, len(units), "\n".join(L) + "\n"
 
 
+def old_index(path):
+    """Rows of an index.md written before facts.json kept them (`index`)."""
+    rows = {}
+    for line in read(path).splitlines():
+        m = re.match(r"^\| (\S+) \| [^|]* \| [^|]* \| (.*?) \| (\d+) \|$", line)
+        if m and m.group(1) != "repo":
+            rows[m.group(1)] = dict(verdict=m.group(2), units=int(m.group(3)))
+    return rows
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("repos", nargs="*")
     ap.add_argument("--all", action="store_true")
-    ap.add_argument("--out", default=CACHE)
+    ap.add_argument("--project", help="projects/<name> (default: C4_PROJECT, the current directory or the only project)")
+    ap.add_argument("--out", help="default: <project>/.cache/c4-from-sources")
     a = ap.parse_args()
     if not a.repos and not a.all:
         ap.error("give repository names or --all")
-    root = os.path.join(a.out, "repos")
+    try:
+        configure(a.project)
+    except ConfigError as e:
+        sys.exit(str(e))
+    out = a.out or CACHE
+    root = os.path.join(out, "repos")
     os.makedirs(root, exist_ok=True)
-    os.makedirs(os.path.join(a.out, "digest"), exist_ok=True)
+    os.makedirs(os.path.join(out, "digest"), exist_ok=True)
 
     if not ORG:
         sys.exit("c4-project.json: no source of type git-org with an org")
@@ -594,7 +698,10 @@ def main():
     if unknown:
         sys.exit(f"not in {ORG}: {', '.join(unknown)}")
 
-    gitops = parse_gitops(clone(GITOPS, root)) if GITOPS else {}
+    try:
+        gitops = parse_gitops(clone(GITOPS, root)) if GITOPS else {}
+    except RuntimeError as e:
+        sys.exit(f"GitOps repository {GITOPS}: {e}")
     rows = []
     for n in names:
         if n in (GITOPS,):
@@ -612,31 +719,45 @@ def main():
             verdict, count, text = digest(n, m, d, apps)
             FACTS[n]["verdict"] = verdict
         except Exception as e:  # keep going: one broken repo must not hide the rest
+            FACTS.pop(n, None)  # a half-built entry must not replace the last good one
             rows.append((n, f"ERROR {e}", 0))
             continue
-        with open(os.path.join(a.out, "digest", n + ".md"), "w") as f:
+        with open(os.path.join(out, "digest", n + ".md"), "w") as f:
             f.write(text)
         rows.append((n, verdict, count))
         print(f"{n}: {verdict} · units={count}", flush=True)
-    with open(os.path.join(a.out, "index.md"), "w") as f:
-        f.write("| repo | lang | pushed | verdict hint | units |\n|---|---|---|---|---|\n")
-        for n, v, c in rows:
-            f.write(f"| {n} | {meta[n]['lang']} | {meta[n]['pushed']} | {v} | {c} |\n")
-        missing = sorted(set(gitops) - set(meta))
-        if missing:
-            f.write("\nReferenced by GitOps but not visible in the org (private, renamed or deleted): "
-                    + ", ".join(missing) + "\n")
-            print("referenced by GitOps, not visible: " + ", ".join(missing))
-    facts_path = os.path.join(a.out, "facts.json")
-    facts = json.load(open(facts_path)) if os.path.isfile(facts_path) else {"repos": {}}
-    facts["repos"].update(FACTS)
-    facts["skipped"] = {**facts.get("skipped", {}), **{n: v for n, v, _ in rows if v.startswith("SKIPPED")}}
+
+    facts_path = os.path.join(out, "facts.json")
+    facts = json.load(open(facts_path)) if os.path.isfile(facts_path) else {}
+    run = {n for n, _, _ in rows}
+    skipped_now = {n: v for n, v, _ in rows if v.startswith("SKIPPED")}
+    # what this run saw replaces what earlier runs said; repositories gone from the organization leave the facts
+    repos = {n: f for n, f in facts.get("repos", {}).items() if n in meta and n not in skipped_now}
+    repos.update(FACTS)
+    facts["repos"] = repos
+    facts["skipped"] = {**{n: v for n, v in facts.get("skipped", {}).items() if n in meta and n not in run}, **skipped_now}
+    index = {n: r for n, r in (facts.get("index") or old_index(os.path.join(out, "index.md"))).items()
+             if n in meta and n not in run}
+    index.update({n: dict(verdict=v, units=c) for n, v, c in rows})
+    facts["index"] = index
     facts["not_visible"] = sorted(set(gitops) - set(meta))
     facts["org"] = sorted(n for n in meta if n != GITOPS)
     facts["source"] = CFG.get("id", "git")
-    json.dump(facts, open(facts_path, "w"), ensure_ascii=False, indent=1)
+    tmp = facts_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(facts, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, facts_path)
+
+    with open(os.path.join(out, "index.md"), "w") as f:  # every repository collected so far, not only this run's
+        f.write("| repo | lang | pushed | verdict hint | units |\n|---|---|---|---|---|\n")
+        for n in sorted(index):
+            f.write(f"| {n} | {meta[n]['lang']} | {meta[n]['pushed']} | {index[n]['verdict']} | {index[n]['units']} |\n")
+        if facts["not_visible"]:
+            f.write("\nReferenced by GitOps but not visible in the org (private, renamed or deleted): "
+                    + ", ".join(facts["not_visible"]) + "\n")
+            print("referenced by GitOps, not visible: " + ", ".join(facts["not_visible"]))
     bad = [r for r in rows if r[1].startswith("ERROR")]
-    print(f"\nindex: {os.path.join(a.out, 'index.md')} · digests: {len(rows) - len(bad)} · errors: {len(bad)}")
+    print(f"\nindex: {os.path.join(out, 'index.md')} · digests: {len(rows) - len(bad)} · errors: {len(bad)}")
     for n, v, _ in bad:
         print(f"  {n}: {v}")
 

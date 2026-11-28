@@ -7,14 +7,16 @@
 | Скилл | Кого запускает | Кто что может писать (держит хук `c4_guard.py`) |
 |---|---|---|
 | `arch-review` | агента `c4-architect`, он по очереди выполняет `arch-check-access`, `arch-check-coupling`, `arch-check-data-flow`, `arch-check-data-ownership`, `arch-check-integration`, `arch-check-model-hygiene`, `arch-check-sprawl` | `reviewer`: файлы только в `projects/<имя>/reviews/`, Bash — подготовка фактов в `projects/<имя>/.cache/arch-review/` |
-| `c4-from-sources` | этап 1 — `c4-verifier` и `c4-researcher`; этапы 2–3 — `c4-fixer`; этап 4 — `c4-auditor` | `readonly` у verifier, researcher, auditor; `fixer` — только `projects/<имя>/generated/`, один файл — один fixer |
+| `c4-from-sources` | этап 1 — `c4-verifier` и `c4-researcher`; этапы 2–3 — `c4-fixer`; этап 4 — `c4-auditor` | `readonly` у verifier, researcher, auditor; `fixer` — только `projects/<имя>/generated/`, один файл — один fixer (файл держит fixer, правивший его первым, до своего завершения) |
 | `likec4-project`, `likec4-dsl` | никого | — |
 
 Агентов запускает главная сессия. У агентов `c4-*` нет инструмента `Agent`, поэтому вложенных запусков нет.
 
 Хуки проекта (`.claude/settings.json`):
-- `PostToolUse` (Edit/Write) → `c4_after_edit.py`: после правки модели запускает быструю проверку и возвращает ошибки агенту. Правку не блокирует.
-- `Stop` → `c4_stop.py`: не даёт главной сессии закончить, пока `verify.py` находит ошибки. Блокирует один раз подряд. Агенты при завершении вызывают `SubagentStop`, а не `Stop`, поэтому их работу этот хук не проверяет: её проверяют этапы с `c4-verifier` и `c4-auditor`.
+- `PostToolUse` (Edit/Write) → `c4_after_edit.py`: после правки модели запускает быструю проверку и возвращает ошибки: главной сессии — все, агенту — его файла и общие для модели, о чужих — только число. Правку не блокирует.
+- `Stop` → `c4_stop.py`: не даёт главной сессии закончить, пока `verify.py` находит ошибки или падает. Блокирует один раз на серию правок модели; пока в фоне работают агенты сессии, не проверяет. Агенты при завершении вызывают `SubagentStop`, а не `Stop`, поэтому их работу этот хук не проверяет: её проверяют этапы с `c4-verifier` и `c4-auditor`.
+
+Guard `c4_guard.py` проверяет Bash по списку разрешённого (чтение, поиск, проверки, выгрузка во временный каталог), а не по списку запретов: неизвестная команда блокируется. Это защита от обычных способов записи, а не песочница — код, который прячет запись, он не видит.
 
 ## Правила для скиллов, агентов и хуков
 
@@ -32,7 +34,7 @@
 | Проверка | Что ловит |
 |---|---|
 | `tools/claude-config/lint.py` | правила официальной документации skills, sub-agents, hooks и правила `ORCH-*` этого проекта (список — `tools/claude-config/RULES.md`) |
-| `tools/claude-config/test_hooks.py` | guard действительно разрешает и блокирует то, что задумано; хуки соблюдают контракт (коды выхода, JSON) |
+| `tools/claude-config/test_hooks.py` | guard действительно разрешает и блокирует то, что задумано; хуки соблюдают контракт (коды выхода, JSON) и ведут себя как описано (в копии репозитория во временном каталоге) |
 | `skillsaw` (`.skillsaw.yaml`) | frontmatter, ссылки, бюджет контекста, опасные хуки; старый долг — в `.skillsaw-baseline.json` |
 | `tools/claude-config/skill-validator.sh` | структура скиллов, токены, ссылки |
 | `tools/claude-config/janitor.sh` | skills-janitor: prompt injection, скрытые инструкции, `curl \| sh` |
