@@ -41,7 +41,7 @@ from collect import read, walk, CODE_EXT  # noqa: E402
 from c4paths import likec4_name  # noqa: E402
 
 # trust of a source: as set in c4-project.json, otherwise by its type (see «Уровни доверия» in SKILL.md)
-TRUST_BY_TYPE = {"git-org": "confirmed", "git-repo": "confirmed", "spec": "intended"}
+TRUST_BY_TYPE = {"git-org": "confirmed", "git-repo": "confirmed", "spec": "intended", "telemetry": "confirmed"}
 TRUST_RU = {"intended": "задумано (спецификация)", "claimed": "со слов (документ, диаграмма, макет)"}
 TRUST, GITOPS_REPO, GIT_SOURCE, LISTED_REPOS = {}, "", None, set()
 
@@ -57,6 +57,27 @@ def configure(project=None):
     LISTED_REPOS = {re.sub(r"\.git$", "", u.rstrip("/").rsplit("/", 1)[-1])
                     for x in collect.SOURCES if x.get("type") == "git-repo" for u in x.get("repos", [])}
     return collect.PROJECT
+
+
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b", re.I)
+
+
+def telemetry_leaks(cache):
+    """A telemetry snapshot holds facts, not data: no mail addresses, credentials or tokens (sources.md)."""
+    out = []
+    for src in (x.get("id") for x in collect.SOURCES if x.get("type") == "telemetry"):
+        base = os.path.join(cache, "sources", src or "")
+        for d, _, files in os.walk(base):
+            for f in files:
+                path = os.path.join(d, f)
+                for no, line in enumerate(read(path).split("\n"), 1):
+                    hit = EMAIL.search(line) or re.search(r"(?<=://)[^/@\s]+@", line) or collect.SECRET_URL_PATH.search(line) \
+                        or collect.SECRET_QUERY.search(line) or collect.SECRET_TOKEN.search(line) \
+                        or re.search(r"(?i)\b(?:authorization|bearer|cookie)\b\s*[:=]", line)
+                    if hit:
+                        out.append(f"Снимок телеметрии с данными ({os.path.relpath(path, cache)}:{no}): «{hit.group(0)[:40]}» — "
+                                   "почта, учётные данные и токены в снимок не попадают, убрать строку (sources.md)")
+    return out
 
 
 def check_cite(cite, cache):
@@ -435,6 +456,7 @@ def main():
                  if not os.path.basename(f).startswith("_") and f not in src_files}
     in_gen = lambda f: os.path.dirname(f) == gen  # noqa: E731
 
+    errors += telemetry_leaks(cache)
     for r in broken:
         errors.append(f"Связь ссылается на несуществующий элемент: {r['src']} -> {r['dst']} "
                       f"({os.path.basename(r['file'])}:{r['line']})")

@@ -429,6 +429,28 @@ def main():
     check(mask("host=db.internal dbname=orders") == "host=db.internal dbname=orders",
           "collect.mask: a DSN without credentials stays as it is")
 
+    # ---- verify.py: a telemetry snapshot holds facts, not data (sources.md «Как читать телеметрию»)
+    import collect
+    import verify
+    d = tempfile.mkdtemp(prefix="c4-telemetry-")
+    try:
+        os.makedirs(os.path.join(d, "sources", "obs"))
+        open(os.path.join(d, "sources", "obs", "edges.md"), "w").write(
+            "shop.api -> erp.example.com: HTTP POST /orders — 120 за 7d (tempo)\n")
+        open(os.path.join(d, "sources", "obs", "callers.md"), "w").write(
+            "/admin/users <- hr-bot (user jane@example.com): 3 за 7d\n"
+            "/hook <- partner: Authorization: Bearer abc\n"
+            "/x <- https://user:pw@erp.example.com/api\n")
+        saved = collect.SOURCES
+        collect.SOURCES = [{"id": "obs", "type": "telemetry"}, {"id": "wiki", "type": "docs"}]
+        leaks = verify.telemetry_leaks(d)
+        collect.SOURCES = saved
+        check(len(leaks) == 3 and all("callers.md" in x for x in leaks),
+              f"verify.telemetry_leaks: mail, auth header and credentials in a URL — errors; facts stay ({len(leaks)} found)")
+        check(verify.TRUST_BY_TYPE.get("telemetry") == "confirmed", "verify: telemetry of production is a confirmed source")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
     # ---- facts.py: the arrow is the initiator, the data may go the other way
     sys.path.insert(0, os.path.join(ROOT, ".claude", "skills", "arch-review"))
     from facts import payload
