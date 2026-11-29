@@ -7,7 +7,7 @@
 | Скилл | Кого запускает | Кто что может писать (держит хук `c4_guard.py`) |
 |---|---|---|
 | `arch-review` | агента `c4-architect`, он по очереди выполняет `arch-check-access`, `arch-check-coupling`, `arch-check-data-flow`, `arch-check-data-ownership`, `arch-check-integration`, `arch-check-model-hygiene`, `arch-check-sprawl` | `reviewer`: файлы только в `projects/<имя>/reviews/`, Bash — подготовка фактов в `projects/<имя>/.cache/arch-review/` |
-| `c4-from-sources` | этап 1 — `c4-verifier` и `c4-researcher`; этапы 2–3 — `c4-fixer`; этап 4 — `c4-auditor` | `readonly` у verifier, researcher, auditor; `fixer` — только `projects/<имя>/generated/`, один файл — один fixer (файл держит fixer, правивший его первым, до своего завершения) |
+| `c4-from-sources` | этап 1 — `c4-verifier` и `c4-researcher`; этапы 2–3 — `c4-fixer`; этап 4 — `c4-auditor` | `readonly` у verifier, researcher, auditor; `fixer` — только файлы `projects/<имя>/generated/` из списка этапа (`.cache/c4-from-sources/hook/assign.json`, пишет координатор), один файл — один fixer (файл держит fixer, правивший его первым, до своего завершения) |
 | `likec4-project`, `likec4-dsl` | никого | — |
 
 Агентов запускает главная сессия. У агентов `c4-*` нет инструмента `Agent`, поэтому вложенных запусков нет.

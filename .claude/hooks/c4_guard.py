@@ -2,7 +2,8 @@
 """PreToolUse guard for the c4-* agents (declared in their .claude/agents/*.md frontmatter).
 
     c4_guard.py readonly   — Bash: read-only commands only (c4-verifier, c4-researcher, c4-auditor)
-    c4_guard.py fixer      — Edit/Write: only files under projects/<name>/generated/, and a file another fixer
+    c4_guard.py fixer      — Edit/Write: only the files of projects/<name>/generated/ that the coordinator assigned
+                             to this stage (.cache/c4-from-sources/hook/assign.json), and a file another fixer
                              is editing stays his until he finishes; Bash: as readonly (c4-fixer)
     c4_guard.py reviewer   — Edit/Write: only files under projects/<name>/reviews/; Bash: as readonly, plus the
                              arch-review fact preparation that writes into projects/<name>/.cache/arch-review/
@@ -533,8 +534,22 @@ def chk_sed(name, args, cmd, ctx, depth):
             scripts.append(a)
         i += 1
     for s in scripts:  # `w file` writes, `e` and the s///e flag run a command
-        if re.search(r"(?:^|[;\n{}0-9$!/])\s*[gpIiMm0-9]*[wWe](?:\s|$|;)", s):
-            raise Blocked("sed: команда w или e в скрипте пишет файл или запускает команду")
+        if sed_writes(s):
+            raise Blocked("sed: команда w/W/e или флаг s///w, s///e в скрипте пишет файл или запускает команду")
+
+
+SED_S = re.compile(r"s([^\s\\\w])((?:\\.|(?!\1)[^\n])*)\1((?:\\.|(?!\1)[^\n])*)\1([^;\n}]*)")
+SED_Y = re.compile(r"y([^\s\\\w])((?:\\.|(?!\1)[^\n])*)\1((?:\\.|(?!\1)[^\n])*)\1")
+SED_ADDR = re.compile(r"/(?:\\.|[^/\n])*/[IM]*|\\([^\n])(?:\\.|(?!\1)[^\n])*\1[IM]*")
+
+
+def sed_writes(script):
+    """A w, W or e command, or an s command with the w or e flag, whatever its delimiter (s|a|b|w f)."""
+    for m in SED_S.finditer(script):
+        if re.match(r"[gpIiMm0-9]*[we]", m.group(4).strip()):
+            return True
+    rest = SED_ADDR.sub(" ", SED_Y.sub(" ", SED_S.sub(" ", script)))
+    return bool(re.search(r"(?:^|[;\n{}\s0-9$!,~+])[wWe](?:\s|$|;|})", rest))
 
 
 def awk_writes(prog):
@@ -547,22 +562,39 @@ def awk_writes(prog):
     return any(re.search(r">|\|", m.group(1)) for m in re.finditer(r"\bprintf?\b([^;{}\n]*)", s))
 
 
+AWK_FLAGS = {"--posix", "-P", "--traditional", "-c", "--re-interval", "-r", "--characters-as-bytes", "-b",
+             "--sandbox", "-S", "--non-decimal-data", "-n", "--bignum", "-M", "--lint", "-L", "--use-lc-numeric", "-N",
+             "--version", "-V", "--help", "-h", "--"}
+
+
 def chk_awk(name, args, cmd, ctx, depth):
-    i = 0
+    """Options by an allowlist: gawk --profile/-p, --pretty-print/-o, --dump-variables/-d write files,
+    -f, -i, -l, -E, --load load code. The program (first argument or -e/--source) is checked for writes."""
+    i, have_prog = 0, False
     while i < len(args):
         a = args[i]
-        if a in ("-f", "-E", "--file", "--exec", "-i", "--include") or a.startswith(("--include=", "--file=", "-i")):
-            raise Blocked(f"{name} {a}: программа из файла или правка на месте")
+        key = a.split("=", 1)[0]
         if a in ("-F", "-v", "--assign", "--field-separator"):
             i += 2
             continue
-        if a.startswith("-"):
+        if key in ("--assign", "--field-separator") or (a[:2] in ("-F", "-v") and len(a) > 2):
             i += 1
             continue
-        if awk_writes(a):
+        if a in ("-e", "--source") or key == "--source":
+            prog = a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < len(args) else "")
+            if awk_writes(prog):
+                raise Blocked(f"{name}: print > файл, | команда или system() в программе")
+            have_prog = True
+            i += 1 if "=" in a else 2
+            continue
+        if a.startswith("-") and a != "-":
+            if a not in AWK_FLAGS:
+                raise Blocked(f"{name} {key}: параметр пишет файлы или подгружает код (разрешены -F, -v, -e и флаги разбора)")
+            i += 1
+            continue
+        if not have_prog and awk_writes(a):
             raise Blocked(f"{name}: print > файл, | команда или system() в программе")
         return
-    return
 
 
 def chk_sort(name, args, cmd, ctx, depth):
@@ -883,8 +915,9 @@ PY_WRITE = re.compile(
     r"\.write_(?:text|bytes)\s*\(|\.(?:touch|unlink|rmdir|mkdir|rename|symlink_to|hardlink_to|link_to|chmod|lchmod)\s*\("
     r"|\bos\.(?:remove|unlink|rmdir|removedirs|rename|renames|replace|makedirs|mkdir|symlink|link|truncate|ftruncate"
     r"|chmod|lchmod|chown|lchown|chflags|mkfifo|mknod|system|popen|exec\w*|spawn\w*|posix_spawn\w*|fork\w*|kill\w*"
-    r"|startfile|write|putenv)\b|\bshutil\b|\bsubprocess\b|\bpty\b|\b__import__\b|\bimportlib\b|\bctypes\b"
-    r"|\bsqlite3\b")
+    r"|startfile|write|putenv|fdopen|pwrite\w*|writev|sendfile|copy_file_range|splice)\b|\bshutil\b|\bsubprocess\b"
+    r"|\bpty\b|\b__import__\b|\bimportlib\b|\bctypes\b|\bsqlite3\b|\bFileIO\b|\bmmap\b|\bdbm\b|\bshelve\b"
+    r"|\.extract(?:all)?\s*\(|\b(?:exec|eval|compile)\s*\(|\b__builtins__\b|\bbuiltins\b")
 PY_MODULE_OPEN = {"io", "codecs", "gzip", "bz2", "lzma", "tarfile", "builtins", "zipfile"}  # open(file, mode)
 JS_WRITE = re.compile(
     r"\b(?:writeFile|appendFile|createWriteStream|unlink|rmSync|rmdir|mkdir|mkdtemp|rename|copyFile|cpSync|symlink"
@@ -985,6 +1018,27 @@ def check_script(path, args, ctx):
         raise Blocked("rels.py snapshot пишет снимок — его делает координатор; агенту — только rels.py diff ИМЯ")
 
 
+JSON_TOOL_FLAGS = {"--sort-keys", "--tab", "--no-indent", "--compact", "--no-ensure-ascii", "--json-lines", "-h", "--help"}
+
+
+def check_json_tool(rest):
+    """json.tool [options] [infile [outfile]]: the second file is opened for writing."""
+    pos, k = [], 0
+    while k < len(rest):
+        a = rest[k]
+        if a == "--indent":
+            k += 2
+            continue
+        if a.startswith("-") and a != "-":
+            if a not in JSON_TOOL_FLAGS and not a.startswith("--indent="):
+                raise Blocked(f"python -m json.tool {a}: неизвестный параметр")
+        else:
+            pos.append(a)
+        k += 1
+    if len(pos) > 1:
+        raise Blocked("python -m json.tool ВХОД ВЫХОД пишет файл — только один входной файл или stdin")
+
+
 def check_python(name, args, cmd, ctx, depth):
     i = 0
     while i < len(args):
@@ -998,10 +1052,11 @@ def check_python(name, args, cmd, ctx, depth):
                     code = letters[k + 1:] or (args[i + 1] if i + 1 < len(args) else "")
                     return check_py_code(code)
                 if ch == "m":
+                    attached = bool(letters[k + 1:])
                     mod = letters[k + 1:] or (args[i + 1] if i + 1 < len(args) else "")
-                    if mod not in ("json.tool", "tokenize", "pydoc_data"):
+                    if mod != "json.tool":
                         raise Blocked(f"python -m {mod}: запускается модуль — разрешён только json.tool")
-                    return
+                    return check_json_tool(args[i + (1 if attached else 2):])
                 if ch in "WX":
                     if not letters[k + 1:]:
                         i += 1
@@ -1118,8 +1173,9 @@ def chk_likec4(name, args, cmd, ctx, depth):
 def chk_npx(name, args, cmd, ctx, depth):
     i = 0
     while i < len(args) and args[i].startswith("-"):
-        if args[i] in ("-p", "--package", "-c", "--call") or args[i].startswith(("--package=", "--call=")):
-            raise Blocked("npx --package/--call ставит пакет или запускает команду")
+        if args[i] not in ("-y", "--yes", "--no", "-q", "--quiet", "--offline", "--prefer-offline", "--no-install"):
+            raise Blocked(f"npx {args[i].split('=', 1)[0]}: параметры npx меняют запускаемый код "
+                          "(--package, --call, --node-options, --shell) — разрешено только npx likec4 …")
         i += 1
     if i >= len(args) or not re.fullmatch(r"likec4(@[\w.^~-]+)?", args[i]):
         raise Blocked("npx: разрешён только likec4")
@@ -1212,6 +1268,22 @@ def with_owners(project, data, change):
     return result
 
 
+def assigned(project, path, data):
+    """The files the coordinator gave the fixers of this stage: projects/<name>/.cache/c4-from-sources/hook/
+    assign.json, {"files": ["generated/api.c4", …]}. The fixer cannot write there (only generated/),
+    so the list is the coordinator's. No list — nothing is assigned in this project, the edit is blocked."""
+    f = os.path.join(project, ".cache", "c4-from-sources", "hook", "assign.json")
+    rel = os.path.relpath(path, project)
+    try:
+        files = {os.path.normpath(x) for x in json.load(open(f)).get("files", [])}
+    except (OSError, ValueError, AttributeError, TypeError):
+        raise Blocked(f"c4_guard: в {os.path.basename(project)} исправителям не выданы файлы (нет списка "
+                      f"{os.path.relpath(f, project)} от координатора) — назови нужную правку в отчёте.")
+    if rel not in files:
+        raise Blocked(f"c4_guard: {rel} не выдан исправителям на этом этапе (выданы: {', '.join(sorted(files)) or 'ничего'})"
+                      " — не трогай его, назови нужную правку в отчёте.")
+
+
 def claim(project, path, data):
     """One file, one fixer: the first fixer to edit a file holds it until he finishes (his Stop hook) or idles."""
     agent = data.get("agent_id")
@@ -1255,6 +1327,7 @@ def check_edit(mode, data):
         raise Blocked(f"c4_guard: этот агент пишет только в projects/<проект>/{allowed}/; {os.path.relpath(path, REPO)} — "
                       "назови нужную правку в отчёте, её сделает координатор.")
     if mode == "fixer":
+        assigned(project, path, data)
         claim(project, path, data)
 
 

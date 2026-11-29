@@ -92,6 +92,25 @@ GUARD = [
            "npm_config_script_shell=/tmp/evil.sh npm run validate",
            "curl -s https://example.com -w '%output{/abs/projects/demo/model.c4}x'",
            "curl -s https://example.com --write-out='%output{/abs/x}x'", "curl -sw '%output{/abs/x}x' https://example.com"),
+    # readonly: the second Kimi review (max reasoning effort)
+    *cases("readonly", ALLOW,
+           "python3 -m json.tool /tmp/m.json", "python3 -m json.tool --indent 2 --sort-keys /tmp/m.json",
+           "cat /tmp/m.json | python3 -m json.tool", "npx -y likec4 validate",
+           "sed 's|a|b|g' f", "sed -n '/warn/p' f", "sed 's/w/x/g' f", "sed -E 's#(a)#\\1w#' f",
+           "gawk -v x=1 -F, '{print $1}' f", "awk -e '{print $2}' f"),
+    *cases("readonly", BLOCK,
+           "python3 -m json.tool /tmp/model.json projects/demo/generated/backend.c4",
+           "python3 -m json.tool --indent 2 /tmp/m.json out.json", "python3 -m tokenize x",
+           "npx --node-options=--require=/tmp/payload.cjs likec4 validate", "npx --shell=/tmp/x likec4 validate",
+           "python3 -I -c \"import io; io.FileIO('projects/demo/generated/backend.c4', 'w').write(b'x')\"",
+           "python3 -I -c \"import os; os.fdopen(3, 'w')\"",
+           "python3 -I -c \"import zipfile; zipfile.ZipFile('/tmp/a.zip').extractall('projects/demo')\"",
+           "python3 -I -c \"exec('o'+'pen(1)')\"",
+           "sed 's|a|b|w projects/demo/generated/backend.c4' /tmp/input.txt", "sed 's#a#b#w out' f",
+           "sed '1 w out' f", "sed '/x/ w out' f", "sed '\\%x% w out' f", "sed 's|a|b|e' f",
+           "gawk --profile=projects/demo/generated/backend.c4 'BEGIN { print 1 }'", "gawk -o out.awk '{print}' f",
+           "gawk -p out '{print}' f", "gawk --dump-variables=out '{print}' f", "gawk -l ext 'BEGIN{}'",
+           "awk -e 'BEGIN{system(\"id\")}'"),
     # readonly: the bypasses found in review — a write glued to an allowed form, other spellings of a write
     *cases("readonly", BLOCK,
            "npx likec4 export json -o /tmp/x;rm -rf projects/demo/generated",
@@ -134,12 +153,11 @@ GUARD = [
            "npx likec4 build -o dist", "npx likec4 format", "npx prettier --write .", "npm install",
            "echo 'unterminated"),
     ("readonly", write("projects/demo/generated/x.c4", "Edit"), BLOCK),
-    # fixer: edits only generated/
-    ("fixer", write("projects/demo/generated/backend.c4", "Edit"), ALLOW),
+    # fixer: edits only generated/ (and only the files the coordinator assigned: checked in the sandbox below)
+    ("fixer", write("projects/demo/generated/backend.c4", "Edit"), BLOCK),  # no assignment in this project
     ("fixer", write("projects/demo/model.c4", "Edit"), BLOCK),
     ("fixer", write("projects/demo/generated/../model.c4"), BLOCK),
     ("fixer", write(".claude/hooks/c4_guard.py"), BLOCK),
-    ("fixer", write("projects/other/generated/x.c4", "Edit"), ALLOW),
     ("fixer", write("generated/x.c4", "Edit"), BLOCK),
     ("fixer", bash("cp projects/demo/model.c4 projects/demo/generated/x.c4"), BLOCK),
     # reviewer: c4-architect, facts into projects/demo/.cache/arch-review/, report into reviews/
@@ -343,6 +361,17 @@ def main():
             p = {"session_id": "s1", "tool_name": tool, "tool_input": {"file_path": os.path.join(t, path)}, "agent_id": agent}
             return hook("c4_guard.py", p, args=("fixer",))[0]
 
+        def assign(project, files):
+            d = os.path.join(t, "projects", project, ".cache", "c4-from-sources", "hook")
+            os.makedirs(d, exist_ok=True)
+            json.dump({"files": files}, open(os.path.join(d, "assign.json"), "w"))
+
+        check(guard("projects/demo/generated/a.c4", "A") == BLOCK, "c4_guard fixer: no files assigned — no edit")
+        assign("demo", ["generated/a.c4", "generated/b.c4"])
+        assign("linked", ["generated/x.c4"])
+        check(guard("projects/demo/generated/_c1.c4", "A") == BLOCK,
+              "c4_guard fixer: a file of generated/ that was not assigned (C1 at the C2 stage)")
+        check(guard("projects/other/generated/a.c4", "A") == BLOCK, "c4_guard fixer: another project, nothing assigned there")
         check(guard("projects/demo/generated/a.c4", "A") == ALLOW, "c4_guard fixer: the first fixer takes the file")
         check(guard("projects/demo/generated/a.c4", "A") == ALLOW, "c4_guard fixer: and keeps editing it")
         check(guard("projects/demo/generated/a.c4", "B") == BLOCK, "c4_guard fixer: another fixer cannot edit that file")

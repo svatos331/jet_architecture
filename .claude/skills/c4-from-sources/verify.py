@@ -515,8 +515,10 @@ def main():
         return "\n".join(out)
 
     def related(x, y):
+        """A technical relation between x and y (or their parents/children): a C1 business arrow is not one."""
         fam = lambda p, q: p == q or p.startswith(q + ".") or q.startswith(p + ".")  # noqa: E731
-        return any((fam(r["src"], x) and fam(r["dst"], y)) or (fam(r["src"], y) and fam(r["dst"], x)) for r in rels)
+        return any((fam(r["src"], x) and fam(r["dst"], y)) or (fam(r["src"], y) and fam(r["dst"], x))
+                   for r in rels if r["kind"] in ("calls", "event", "data"))
 
     def patterns(q):
         pats = [rx for el, rx in hosts if el == q]
@@ -576,6 +578,10 @@ def main():
                         return True
             return found
 
+        if r["kind"] == "business" and not r["cite"]:  # SKILL.md: no technical relations under it — it needs evidence
+            errors.append(f"C1: бизнес-связь без технических под ней и без основания ({where}): {name}"
+                          " — дописать `// основание:` или технические связи между контейнерами")
+            continue
         if r["cite"]:
             ok, src, why = check_cite(r["cite"], cache)
             if ok and not r["cite"].strip().startswith("@"):

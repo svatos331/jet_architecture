@@ -37,6 +37,7 @@ PROJECT = CACHE = None
 CONFIG, SOURCES, CFG = {}, [], {}
 PROVIDER, HOST, ORG, GITOPS, SVC_SUFFIX = "github", "", "", "", "-svc"
 UNIT_SKIP_SUFFIXES, GITOPS_IGNORE, UNIT_PREFIXES = (), set(), []
+FALLBACK = {}  # repository -> (deployed revision that could not be fetched, why): its facts are from the default branch
 PATHS = {}  # file-safe repository name -> path in the organization (GitLab subgroups: sub/name -> sub__name)
 VAL_LINK = DEPLOY_MARKERS = GH_ENV = None
 
@@ -162,7 +163,8 @@ def clone(name, root, branch=None):
     if os.path.isdir(os.path.join(dst, ".git")):
         r = subprocess.run(["git", "-C", dst, "fetch", "-q", "--depth", "1", "origin", branch or "HEAD"],
                            capture_output=True, text=True)
-        if r.returncode != 0 and branch:  # the deployed branch is gone: the default branch, as a fresh clone does
+        if r.returncode != 0 and branch:  # the deployed revision is gone: the default branch, and say so
+            FALLBACK[name] = (branch, r.stderr.strip()[:200])
             return clone(name, root)
         if r.returncode != 0:  # a stale clone would pass for the current code
             raise RuntimeError(f"fetch {name}: {r.stderr.strip()[:200]} — клон не обновлён")
@@ -183,7 +185,9 @@ def clone(name, root, branch=None):
         args += ["--branch", branch]
     r = subprocess.run(args, capture_output=True, text=True, env=GH_ENV if PROVIDER == "github" else None)
     if r.returncode != 0 and branch:
-        return clone(name, root)
+        # `clone --branch` takes only branches and tags: a commit (SHA) is fetched into a clone of the default branch
+        clone(name, root)
+        return clone(name, root, branch)
     if r.returncode != 0:
         raise RuntimeError(f"clone {name}: {r.stderr.strip()[:200]}")
     disable_likec4(dst)
@@ -722,9 +726,17 @@ def main():
         prod_revs = [x["revision"] for x in apps if x["env"] == "prod" and x["revision"] in revs]
         branch = (prod_revs or revs or [None])[0]
         try:
+            FALLBACK.pop(n, None)
             d = clone(n, root, branch if branch != m["branch"] else None)
             verdict, count, text = digest(n, m, d, apps)
             FACTS[n]["verdict"] = verdict
+            if n in FALLBACK:
+                want, why = FALLBACK[n]
+                FACTS[n]["revision_fallback"] = dict(requested=want, actual=m["branch"], error=why)
+                text = (f"> WARNING: deployed revision `{want}` could not be fetched ({why}); "
+                        f"the facts below are from the default branch `{m['branch']}`, not from what is deployed.\n\n"
+                        + text)
+                print(f"{n}: WARNING deployed revision {want} not fetched — facts from {m['branch']}", flush=True)
         except Exception as e:  # keep going: one broken repo must not hide the rest
             FACTS.pop(n, None)  # a half-built entry must not replace the last good one
             rows.append((n, f"ERROR {e}", 0))
@@ -765,6 +777,8 @@ def main():
             print("referenced by GitOps, not visible: " + ", ".join(facts["not_visible"]))
     bad = [r for r in rows if r[1].startswith("ERROR")]
     print(f"\nindex: {os.path.join(out, 'index.md')} · digests: {len(rows) - len(bad)} · errors: {len(bad)}")
+    for n in sorted(FALLBACK):
+        print(f"  {n}: facts from the default branch — deployed revision {FALLBACK[n][0]} not fetched")
     for n, v, _ in bad:
         print(f"  {n}: {v}")
 
