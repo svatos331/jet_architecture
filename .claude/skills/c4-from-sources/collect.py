@@ -38,7 +38,7 @@ CONFIG, SOURCES, CFG = {}, [], {}
 PROVIDER, HOST, ORG, GITOPS, SVC_SUFFIX = "github", "", "", "", "-svc"
 UNIT_SKIP_SUFFIXES, GITOPS_IGNORE, UNIT_PREFIXES = (), set(), []
 PATHS = {}  # file-safe repository name -> path in the organization (GitLab subgroups: sub/name -> sub__name)
-VAL_LINK = DEPLOY_MARKERS = None
+VAL_LINK = DEPLOY_MARKERS = GH_ENV = None
 
 
 class ConfigError(Exception):
@@ -48,7 +48,7 @@ class ConfigError(Exception):
 def configure(project=None):
     """Load the company project: `project` if given, else C4_PROJECT, the current directory or the only project."""
     global PROJECT, CACHE, CONFIG, SOURCES, CFG, PROVIDER, HOST, ORG, GITOPS, SVC_SUFFIX
-    global UNIT_SKIP_SUFFIXES, GITOPS_IGNORE, UNIT_PREFIXES, VAL_LINK, DEPLOY_MARKERS
+    global UNIT_SKIP_SUFFIXES, GITOPS_IGNORE, UNIT_PREFIXES, VAL_LINK, DEPLOY_MARKERS, GH_ENV
     try:
         PROJECT = resolve_project(project) if project else require_project()
     except SystemExit as e:
@@ -68,6 +68,8 @@ def configure(project=None):
     PROVIDER = CFG.get("provider", "github")
     HOST = CFG.get("host") or {"github": "github.com", "gitlab": "gitlab.com"}.get(PROVIDER, "")
     ORG = CFG.get("org", "")
+    # gh talks to github.com unless GH_HOST names the server: GitHub Enterprise is set by `host`
+    GH_ENV = dict(os.environ, GH_HOST=HOST) if PROVIDER == "github" and CFG.get("host") else None
     GITOPS = CFG.get("gitops_repo") or ""  # ArgoCD repository; none — deploy is judged by CI/CD only
     SVC_SUFFIX = CFG.get("service_dns_suffix", "-svc")  # how internal services are addressed in config (name-svc)
     UNIT_SKIP_SUFFIXES = tuple(CFG.get("unit_skip_suffixes", []))  # deploy units that are not services (DB, secrets)
@@ -128,8 +130,8 @@ SENSITIVE = re.compile(r"(PASSWORD|PASSWD|TOKEN|SECRET|_KEY$|APIKEY|PRIVATE)")
 LISTEN = re.compile(r"^(0\.0\.0\.0|127\.0\.0\.1|localhost|::)?$")
 
 
-def sh(*cmd, cwd=None, check=True):
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+def sh(*cmd, cwd=None, check=True, env=None):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
     if check and r.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)}: {r.stderr.strip()[:300]}")
     return r.stdout
@@ -167,6 +169,10 @@ def clone(name, root, branch=None):
         r = subprocess.run(["git", "-C", dst, "reset", "-q", "--hard", "FETCH_HEAD"], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"reset {name}: {r.stderr.strip()[:200]} — клон не обновлён")
+        # files that are not in the fetched commit (left from before, renamed configs) would pass for its code
+        r = subprocess.run(["git", "-C", dst, "clean", "-q", "-ffdx"], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"clean {name}: {r.stderr.strip()[:200]} — клон не обновлён")
         disable_likec4(dst)
         return dst
     if PROVIDER == "github":
@@ -175,7 +181,7 @@ def clone(name, root, branch=None):
         args = ["git", "clone", "-q", "--depth", "1", f"https://{HOST}/{ORG}/{PATHS.get(name, name)}.git", dst]
     if branch:
         args += ["--branch", branch]
-    r = subprocess.run(args, capture_output=True, text=True)
+    r = subprocess.run(args, capture_output=True, text=True, env=GH_ENV if PROVIDER == "github" else None)
     if r.returncode != 0 and branch:
         return clone(name, root)
     if r.returncode != 0:
@@ -188,7 +194,8 @@ def list_repos():
     """Repositories of the organization: name -> lang, pushed, archived, empty, desc, branch."""
     if PROVIDER == "github":
         listing = json.loads(sh("gh", "repo", "list", ORG, "--limit", "1000", "--json",
-                                "name,description,isArchived,isEmpty,primaryLanguage,pushedAt,defaultBranchRef"))
+                                "name,description,isArchived,isEmpty,primaryLanguage,pushedAt,defaultBranchRef",
+                                env=GH_ENV))
         return {r["name"]: dict(lang=(r.get("primaryLanguage") or {}).get("name") or "-", pushed=(r.get("pushedAt") or "")[:10],
                                 archived=r["isArchived"], empty=r["isEmpty"], desc=r.get("description") or "",
                                 branch=(r.get("defaultBranchRef") or {}).get("name") or "?") for r in listing}

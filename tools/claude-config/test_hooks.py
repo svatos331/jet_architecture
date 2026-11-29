@@ -74,7 +74,24 @@ GUARD = [
            "sh -euo pipefail -c 'grep x f'", 'bash -c "grep -c x f"', "timeout 60 npx likec4 validate",
            "x=$(grep -c y f); echo $x", "echo $((1 + 2))", "tar -tzf a.tgz", "unzip -l a.zip",
            "# a comment\ngrep x f", "LC_ALL=C sort f", "date +%F",
-           "while IFS= read -r line; do echo \"$line\"; done < generated/_hosts.tsv"),
+           "while IFS= read -r line; do echo \"$line\"; done < generated/_hosts.tsv",
+           "tar tzf a.tgz", "tar -xOzf a.tgz path/in/archive", "tar --list --file=a.tar",
+           "npm run validate", "curl -s -o /dev/null -w '%{http_code}' https://example.com"),
+    # readonly: the bypasses found in the Kimi review of PR #1 (and the ones found while checking it)
+    *cases("readonly", BLOCK,
+           "python3 projects/demo/reviews/verify.py", "python3 projects/demo/generated/facts.py",
+           "python3 /tmp/x/lint.py", "python3 projects/demo/reviews/rels.py diff x", "./projects/demo/reviews/test_hooks.py",
+           "sqlite3 -readonly :memory: '.shell rm -rf projects/demo/generated'",
+           "sqlite3 -readonly :memory: '.output projects/demo/model.c4' 'select 1;'",
+           "echo '.shell id' | sqlite3 -readonly x.db",
+           "tar -tf a.tar --checkpoint=1 --checkpoint-action=exec='rm -rf x'",
+           "tar -tf a.tar --use-compress-program='sh -c id'", "tar -tf a.tar -I 'sh -c id'",
+           "tar -xOf a.tar --to-command=id", "tar -tf a.tar --rsh-command=/tmp/x", "tar -tf host:a.tar",
+           "tar -tf a.tar -g /tmp/snap", "tar xf a.tar",
+           "cd projects/demo/reviews && npm run validate", "npm run validate --prefix /tmp/evil",
+           "npm_config_script_shell=/tmp/evil.sh npm run validate",
+           "curl -s https://example.com -w '%output{/abs/projects/demo/model.c4}x'",
+           "curl -s https://example.com --write-out='%output{/abs/x}x'", "curl -sw '%output{/abs/x}x' https://example.com"),
     # readonly: the bypasses found in review — a write glued to an allowed form, other spellings of a write
     *cases("readonly", BLOCK,
            "npx likec4 export json -o /tmp/x;rm -rf projects/demo/generated",
@@ -141,6 +158,7 @@ GUARD = [
     ("reviewer", bash("python3 .claude/skills/arch-review/facts.py > projects/demo/model.c4"), BLOCK),
     ("reviewer", bash("mkdir -p projects/demo/.cache/arch-review && rm -rf generated"), BLOCK),
     ("reviewer", bash("npx likec4 export json --skip-layout -o projects/demo/.cache/arch-review/model.json/../../../generated/x.c4"), BLOCK),
+    ("reviewer", bash("python3 projects/demo/reviews/facts.py"), BLOCK),
 ]
 
 
@@ -214,6 +232,20 @@ def main():
     for mode in ("readonly", "fixer", "reviewer"):
         code, _, _ = run("c4_guard.py", [mode], "not json")
         check(code == BLOCK, f"c4_guard {mode:<8} fails closed on malformed input (exit {code})")
+    # a write through a symlink is judged by where it leads: a link in /tmp into the repository is not /tmp
+    link_dir = tempfile.mkdtemp(prefix="c4-guard-link-")
+    try:
+        os.symlink(os.path.join(ROOT, "README.md"), os.path.join(link_dir, "readme-link"))
+        os.symlink(ROOT, os.path.join(link_dir, "repo-link"))
+        for target in ("readme-link", "repo-link/README.md"):
+            cmd = f"echo x > {os.path.join(link_dir, target)}"
+            code, _, err = run("c4_guard.py", ["readonly"], json.dumps(bash(cmd)))
+            check(code == BLOCK, f"c4_guard readonly block  symlink from /tmp into the repository: {target}"
+                  + ("" if code == BLOCK else f"  (got exit {code})"))
+        code, _, err = run("c4_guard.py", ["readonly"], json.dumps(bash(f"echo x > {link_dir}/plain.txt")))
+        check(code == ALLOW, f"c4_guard readonly allow  plain file in /tmp next to the links (exit {code}: {err[:120]})")
+    finally:
+        shutil.rmtree(link_dir, ignore_errors=True)
     code, out, _ = run("c4_guard.py", ["release"], "not json")
     check(code == 0 and stdout_ok(out), f"c4_guard release never blocks, even on malformed input (exit {code})")
 

@@ -33,6 +33,7 @@ except ImportError:  # not on POSIX: the file ownership of fixers is then not lo
     fcntl = None
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_REAL = os.path.realpath(REPO)
 PROJECTS = os.path.join(REPO, "projects")
 WRITE_DIRS = {"fixer": "generated", "reviewer": "reviews"}
 TMP_ROOTS = tuple(sorted({"/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", tempfile.gettempdir(),
@@ -262,10 +263,18 @@ def norm(p, ctx):
     return os.path.normpath(p)
 
 
+def under(p, root):
+    return p == root or p.startswith(root + os.sep)
+
+
 def in_tmp(p):
-    """Inside the temporary directory, and not inside this repository (which may itself live under /tmp)."""
-    return bool(p) and any(p == r or p.startswith(r + os.sep) for r in TMP_ROOTS) \
-        and not (p == REPO or p.startswith(REPO + os.sep))
+    """Inside the temporary directory, and not inside this repository (which may itself live under /tmp).
+    The real path counts too: a symlink in /tmp may point into the repository."""
+    if not p:
+        return False
+    real = os.path.realpath(p)
+    return any(under(p, r) for r in TMP_ROOTS) and any(under(real, r) for r in TMP_ROOTS) \
+        and not under(p, REPO) and not under(real, REPO_REAL)
 
 
 def arch_review(p, *tail):
@@ -273,8 +282,11 @@ def arch_review(p, *tail):
     if not p:
         return False
     rel = os.path.relpath(p, PROJECTS).split(os.sep)
-    return len(rel) == 3 + len(tail) and rel[0] not in ("..", ".", "") and rel[1:3] == [".cache", "arch-review"] \
-        and rel[3:] == list(tail)
+    if not (len(rel) == 3 + len(tail) and rel[0] not in ("..", ".", "") and rel[1:3] == [".cache", "arch-review"]
+            and rel[3:] == list(tail)):
+        return False
+    # a symlink inside .cache/arch-review/ must not lead out of it
+    return under(os.path.realpath(p), os.path.realpath(os.path.join(PROJECTS, rel[0], ".cache", "arch-review")))
 
 
 # ---------- the checks ----------
@@ -303,6 +315,8 @@ def check_assignment(word):
         return
     if name in PAGER_ENV and value in ("", "cat", "less", "more"):
         return
+    if name.lower().startswith("npm_config_"):  # npm reads its settings from the environment in any case
+        raise Blocked(f"переменная {name} меняет настройки npm (например, script-shell)")
     if re.fullmatch(r"[a-z_][a-z0-9_]*", name):  # a shell variable of the command itself, not an environment knob
         return
     raise Blocked(f"переменная {name} перед командой может подменить поведение программы")
@@ -594,19 +608,50 @@ def chk_compress(name, args, cmd, ctx, depth):
         raise Blocked(f"{name} меняет файлы на месте (можно -c, -l, -t)")
 
 
+TAR_LETTERS = set("txOvzjJZaqf")  # list, extract to stdout, verbose, decompression, archive file
+TAR_LONGS = {"--list", "--extract", "--get", "--to-stdout", "--verbose", "--gzip", "--gunzip", "--ungzip", "--bzip2",
+             "--xz", "--zstd", "--lzma", "--auto-compress", "--fast-read", "--wildcards", "--no-wildcards",
+             "--anchored", "--no-anchored", "--ignore-case", "--no-ignore-case", "--force-local"}
+TAR_LONGS_VALUE = {"--file", "--exclude", "--include"}
+
+
 def chk_tar(name, args, cmd, ctx, depth):
-    first = args[0] if args else ""
-    letters = (first if not first.startswith("-") else "") + short_letters(args, "fCbT")
-    longs = set(args)
-    if set(letters) & set("cruA") or longs & {"--create", "--append", "--update", "--delete", "--concatenate", "--catenate"}:
-        raise Blocked("tar создаёт или меняет архив")
-    if ("x" in letters or "--extract" in longs or "--get" in longs) and not ("O" in letters or "--to-stdout" in longs):
+    """tar -t and tar -xO only, by an allowlist of options: others run programs (--use-compress-program, -I,
+    --checkpoint-action, --to-command, --rsh-command, -F) or write files (-g, --index-file)."""
+    letters, files, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            key = a.split("=", 1)[0]
+            if key in TAR_LONGS_VALUE:
+                if key == "--file":
+                    files.append(a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < len(args) else ""))
+                i += 1 if "=" in a else 2
+                continue
+            if a not in TAR_LONGS:
+                raise Blocked(f"tar {key}: разрешены только -t и -xO с параметрами чтения")
+            letters += {"--list": "t", "--extract": "x", "--get": "x", "--to-stdout": "O"}.get(a, "")
+        elif a.startswith("-") and len(a) > 1 or (i == 0 and a and not a.startswith("-")):
+            cluster = a[1:] if a.startswith("-") else a
+            for k, ch in enumerate(cluster):
+                if ch not in TAR_LETTERS:
+                    raise Blocked(f"tar -{ch}: разрешены только -t и -xO с параметрами чтения")
+                letters.append(ch)
+                if ch == "f":
+                    rest = cluster[k + 1:]
+                    if rest and a.startswith("-"):
+                        files.append(rest)
+                    else:
+                        files.append(args[i + 1] if i + 1 < len(args) else "")
+                        i += 1
+                    break
+        i += 1
+    if "t" not in letters and "x" not in letters:
+        raise Blocked("tar: разрешены только -t (список) и -xO (в stdout)")
+    if "x" in letters and "O" not in letters:
         raise Blocked("tar -x распаковывает файлы (можно -t или -xO)")
-
-
-def chk_sqlite(name, args, cmd, ctx, depth):
-    if "-readonly" not in args:
-        raise Blocked("sqlite3 только с -readonly")
+    if any(":" in f for f in files) and "--force-local" not in args:
+        raise Blocked("tar -f host:file запускает удалённую команду (rsh)")
 
 
 def chk_mkdir(name, args, cmd, ctx, depth):
@@ -802,17 +847,19 @@ def chk_curl(name, args, cmd, ctx, depth):
         if a.startswith("--"):
             key, _, val = a.partition("=")
             if key == "--output":
-                if not in_tmp(norm(val or nxt, ctx)):
+                if (val or nxt) != "/dev/null" and not in_tmp(norm(val or nxt, ctx)):
                     raise Blocked("curl --output: только во временный каталог")
             elif key in longs_write or (key.startswith("--data") and not get):
                 raise Blocked(f"curl {key} пишет файл или шлёт данные")
             elif key == "--request":
                 method = val or nxt
+            elif key == "--write-out" and "%output{" in (val or nxt):
+                raise Blocked("curl --write-out %output{…} пишет файл")
         elif a.startswith("-") and len(a) > 1:
             for k, ch in enumerate(a[1:], 1):
                 value = a[k + 1:] or nxt
                 if ch == "o":
-                    if not in_tmp(norm(value, ctx)):
+                    if (value) != "/dev/null" and not in_tmp(norm(value, ctx)):
                         raise Blocked("curl -o: только во временный каталог")
                     break
                 if ch in "OcTFK" or (ch == "d" and not get):
@@ -821,6 +868,8 @@ def chk_curl(name, args, cmd, ctx, depth):
                     raise Blocked("curl -D пишет заголовки в файл")
                 if ch == "X":
                     method = value
+                if ch == "w" and "%output{" in value:
+                    raise Blocked("curl -w %output{…} пишет файл")
                 if ch in "AbCdDeEHmPQrtuUwxXyYz":
                     break
         i += 1
@@ -917,18 +966,23 @@ def check_py_code(code):
             raise Blocked(f"python: {m.group(1)}(…) на запись")
 
 
+SCRIPTS = {  # the scripts an agent may run, by their place in this repository (a same-named file elsewhere is not one)
+    ".claude/skills/c4-from-sources/verify.py", ".claude/skills/c4-from-sources/rels.py",
+    ".claude/skills/arch-review/facts.py", "tools/claude-config/lint.py", "tools/claude-config/test_hooks.py",
+}
+
+
 def check_script(path, args, ctx):
     base = os.path.basename(path)
-    full = norm(path, ctx) or path
     if base == "collect.py":
         raise Blocked("collect.py клонирует репозитории и пишет сводки — его запускает координатор")
-    if base == "rels.py":
-        if len(args) != 2 or args[0] != "diff":
-            raise Blocked("rels.py snapshot пишет снимок — его делает координатор; агенту — только rels.py diff ИМЯ")
-        return
-    if base in ("verify.py", "facts.py", "lint.py", "test_hooks.py") and ".cache" not in full.split(os.sep):
-        return
-    raise Blocked(f"python {path}: чужой или неизвестный скрипт — разбор делай через python3 -I -c или here-документ")
+    full = norm(path, ctx)
+    known = {os.path.realpath(os.path.join(REPO, s)) for s in SCRIPTS}
+    if not full or os.path.realpath(full) not in known:
+        raise Blocked(f"python {path}: чужой или неизвестный скрипт (разрешены только штатные: "
+                      f"{', '.join(sorted(SCRIPTS))}) — разбор делай через python3 -I -c или here-документ")
+    if base == "rels.py" and (len(args) != 2 or args[0] != "diff"):
+        raise Blocked("rels.py snapshot пишет снимок — его делает координатор; агенту — только rels.py diff ИМЯ")
 
 
 def check_python(name, args, cmd, ctx, depth):
@@ -1079,6 +1133,11 @@ def chk_npm(name, args, cmd, ctx, depth):
     if pos[:1] and pos[0] in ("ls", "list", "view", "v", "info", "show", "outdated", "explain", "why", "help"):
         return
     if pos[:2] == ["run", "validate"]:
+        # package.json and .npmrc are read from the current directory, options can name another package
+        if args != ["run", "validate"]:
+            raise Blocked("npm run validate — без других параметров")
+        if not ctx.cwd or os.path.realpath(ctx.cwd) != REPO_REAL:
+            raise Blocked("npm run validate — только в корне репозитория (после cd каталог неизвестен)")
         return
     raise Blocked(f"npm {' '.join(pos[:2])}: ставит пакеты или запускает сборку")
 
@@ -1101,13 +1160,14 @@ CHECKERS = {
     "yq": chk_opt_block("-i", "--inplace"), "xxd": chk_xxd, "unzip": chk_unzip,
     "gzip": chk_compress, "gunzip": chk_compress, "bzip2": chk_compress, "bunzip2": chk_compress, "xz": chk_compress,
     "unxz": chk_compress, "zstd": chk_compress, "unzstd": chk_compress, "lzma": chk_compress,
-    "tar": chk_tar, "sqlite3": chk_sqlite, "mkdir": chk_mkdir, "mktemp": chk_mktemp, "tee": chk_tee,
+    "tar": chk_tar, "mkdir": chk_mkdir, "mktemp": chk_mktemp, "tee": chk_tee,
     "git": chk_git, "gh": chk_hosting, "glab": chk_hosting, "curl": chk_curl,
     "node": chk_node, "perl": chk_perl, "ruby": chk_ruby,
     "likec4": chk_likec4, "npx": chk_npx, "npm": chk_npm,
     "source": chk_block("исполняет файл"), ".": chk_block("исполняет файл"),
     "sudo": chk_block("повышение прав"), "doas": chk_block("повышение прав"), "su": chk_block("повышение прав"),
-    "nohup": chk_block("пишет nohup.out"), "trap": chk_block("запускает команду по сигналу"),
+    "nohup": chk_block("пишет nohup.out"),
+    "sqlite3": chk_block("команды .shell, .system, .output запускают программы и пишут файлы даже с -readonly"), "trap": chk_block("запускает команду по сигналу"),
 }
 
 
