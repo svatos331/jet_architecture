@@ -1,0 +1,25 @@
+{
+  "version": "1",
+  "generated_by": "skillsaw 0.23.0",
+  "generated_at": "2026-11-28T14:34:35.292270+00:00",
+  "violations": [
+    {
+      "fingerprint": "9ba61d9fcb68ecae",
+      "rule_id": "context-budget",
+      "file_path": ".claude/skills/c4-from-sources/SKILL.md",
+      "message": "Estimated 10,590 tokens exceeds skill error limit of 6,000",
+      "severity": "error",
+      "value": 10590,
+      "baseline_mode": "ceiling"
+    },
+    {
+      "fingerprint": "25caca55c134691c",
+      "rule_id": "context-budget",
+      "file_path": ".claude/skills/likec4-dsl/SKILL.md",
+      "message": "Estimated 7,391 tokens exceeds skill error limit of 6,000",
+      "severity": "error",
+      "value": 7391,
+      "baseline_mode": "ceiling"
+    }
+  ]
+}

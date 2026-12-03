@@ -1,0 +1,18 @@
+# skillsaw — линтер скиллов, агентов, хуков и CLAUDE.md (https://skillsaw.org/rules/).
+# Запускается в pre-push (lefthook.yml). Старые находки — в .skillsaw-baseline.json: падает только на новых.
+version: "0.23.0"
+
+rules:
+  # Эвристика ищет английское «Use when …» и не понимает «Используй, когда …» / «Запускается скиллом …».
+  # Когда вызывать скилл, проверяет tools/claude-config/lint.py (ORCH-*) и сам прогон скиллов.
+  content-description-routing:
+    enabled: false
+
+exclude:
+  - ".cache/**"        # кэш инструментов
+  - "projects/**"      # проекты компаний: в git не попадают, в т.ч. клоны их репозиториев со своими CLAUDE.md
+  - "node_modules/**"
+  - "dist/**"
+  - "**/__pycache__/**"
+
+fail-on: error

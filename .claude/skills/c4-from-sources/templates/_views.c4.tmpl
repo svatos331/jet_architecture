@@ -1,0 +1,26 @@
+// Сгенерировано скиллом c4-from-sources. Виды уровня систем.
+// index (в ручном файле модели) — ландшафт: все люди, все наши и все внешние системы. Здесь:
+//   <id>_c1   — контекстная диаграмма одной нашей системы: она, её люди и соседи;
+//   <id>_c2   — контейнеры системы;
+//   landscape_<…> — ландшафт по направлению, для работы с большой картиной по частям.
+//
+// Образец контекстного вида:
+//   view product_c1 {
+//     title 'C1 — Продукт'
+//     include product, * -> product, product -> *
+//     exclude * -> * where kind is calls
+//     exclude * -> * where kind is event
+//     exclude * -> * where kind is data
+//   }
+//
+// Образец вида по направлению:
+//   view landscape_finance {
+//     title 'Ландшафт — Финансы и учёт'
+//     include accountant, erp, bank
+//     exclude * -> * where kind is calls
+//     exclude * -> * where kind is event
+//     exclude * -> * where kind is data
+//   }
+
+views {
+}

@@ -1,0 +1,20 @@
+// Ручной файл модели (hand_model_file в c4-project.json). Пишет человек; скилл c4-from-sources правит здесь
+// только вид index, тип и подпись связей между системами и тип стороннего элемента — и называет правку в ответе.
+specification {
+  element system
+  element container
+}
+
+model {
+}
+
+views {
+  view index {
+    title 'Ландшафт систем'
+    description 'Легенда: цвета, формы и ключевые термины компании'
+    include *
+    exclude * -> * where kind is calls
+    exclude * -> * where kind is event
+    exclude * -> * where kind is data
+  }
+}

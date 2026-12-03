@@ -1,0 +1,21 @@
+# Проверки скиллов, агентов и хуков Claude Code перед push. Что они ловят — CLAUDE.md, «Проверки перед push».
+# Вручную: npx lefthook run pre-push. Нужны uv и go.
+pre-push:
+  parallel: true
+  commands:
+    claude-config-lint:
+      glob: "{.claude/**,CLAUDE.md,tools/claude-config/**}"
+      run: uv run --quiet tools/claude-config/lint.py
+    hook-tests:
+      # the hooks import c4paths.py and run verify.py (which imports collect.py): their changes break hooks too
+      glob: "{.claude/hooks/**,.claude/agents/**,.claude/settings*.json,.claude/skills/c4-from-sources/*.py,tools/claude-config/**}"
+      run: python3 tools/claude-config/test_hooks.py
+    skillsaw:
+      glob: "{.claude/**,CLAUDE.md,.skillsaw*}"
+      run: uvx --quiet skillsaw@0.23.0 lint -q --no-progress
+    skill-validator:
+      glob: ".claude/skills/**"
+      run: bash tools/claude-config/skill-validator.sh
+    skills-janitor:
+      glob: ".claude/skills/**"
+      run: bash tools/claude-config/janitor.sh
